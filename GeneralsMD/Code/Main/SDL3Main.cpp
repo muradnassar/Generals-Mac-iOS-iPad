@@ -338,15 +338,19 @@ int main(int argc, char* argv[])
 	{
 		const char *home = getenv("HOME");
 
-		// <bundle>/GameData, derived from the executable path (argv[0])
+		// <bundle>/GameData and <bundle>/SupportData, derived from the executable path (argv[0])
+		char bundleDir[1024] = {0};
 		char bundleData[1024] = {0};
+		char supportData[1024] = {0};
 		if (argc > 0 && argv[0] != nullptr) {
 			const char *slash = strrchr(argv[0], '/');
 			if (slash != nullptr) {
 				const size_t dirLen = (size_t)(slash - argv[0]);
-				if (dirLen < sizeof(bundleData) - 16) {
-					memcpy(bundleData, argv[0], dirLen);
-					snprintf(bundleData + dirLen, sizeof(bundleData) - dirLen, "/GameData");
+				if (dirLen < sizeof(bundleDir) - 16) {
+					memcpy(bundleDir, argv[0], dirLen);
+					bundleDir[dirLen] = '\0';
+					snprintf(bundleData, sizeof(bundleData), "%s/GameData", bundleDir);
+					snprintf(supportData, sizeof(supportData), "%s/SupportData", bundleDir);
 				}
 			}
 		}
@@ -377,21 +381,51 @@ int main(int argc, char* argv[])
 			mkdir(cacheDir, 0755);
 			setenv("DXVK_STATE_CACHE_PATH", cacheDir, 0);
 
+			auto seedFileIfMissing = [](const std::filesystem::path &src,
+			                            const std::filesystem::path &dst) {
+				std::error_code fsError;
+				if (!std::filesystem::exists(src, fsError) ||
+				    std::filesystem::exists(dst, fsError)) {
+					return;
+				}
+				std::filesystem::create_directories(dst.parent_path(), fsError);
+				std::filesystem::copy_file(src, dst, fsError);
+				if (!fsError) {
+					fprintf(stderr, "INFO: Seeded %s\n", dst.c_str());
+				}
+			};
+
+			// Seed default settings on first run (full detail instead of the
+			// 2003 auto-detect, which drops unknown GPUs to Low).
+			const std::filesystem::path userDataDir =
+				std::filesystem::path(home) / "Library/Application Support/GeneralsX/GeneralsZH";
 			if (usingBundleData) {
-				// Seed default settings on first run (full detail instead of the
-				// 2003 auto-detect, which drops unknown GPUs to Low).
-				char userDataDir[1024], optionsPath[1024];
-				snprintf(userDataDir, sizeof(userDataDir),
-				         "%s/Library/Application Support/GeneralsX/GeneralsZH", home);
-				snprintf(optionsPath, sizeof(optionsPath), "%s/Options.ini", userDataDir);
-				if (access(optionsPath, F_OK) != 0 && access("DefaultOptions.ini", R_OK) == 0) {
-					std::error_code fsError;
-					std::filesystem::create_directories(userDataDir, fsError);
-					std::filesystem::copy_file("DefaultOptions.ini", optionsPath, fsError);
-					if (!fsError) {
-						fprintf(stderr, "INFO: Seeded default Options.ini\n");
+				seedFileIfMissing("DefaultOptions.ini", userDataDir / "Options.ini");
+			} else if (supportData[0] != '\0') {
+				seedFileIfMissing(std::filesystem::path(supportData) / "DefaultOptions.ini",
+				                  userDataDir / "Options.ini");
+			}
+
+			if (!usingBundleData && supportData[0] != '\0' && access(supportData, R_OK) == 0) {
+				// Dev/unsigned IPAs ship without GameData so the user supplies
+				// retail .big archives in Documents; still seed fonts and dxvk.conf.
+				const std::filesystem::path docsDir = std::filesystem::path(home) / "Documents";
+				const std::filesystem::path supportDir(supportData);
+				seedFileIfMissing(supportDir / "dxvk.conf", docsDir / "dxvk.conf");
+
+				std::error_code fsError;
+				const std::filesystem::path srcFonts = supportDir / "fonts";
+				if (std::filesystem::is_directory(srcFonts, fsError)) {
+					for (const auto &entry : std::filesystem::directory_iterator(srcFonts, fsError)) {
+						if (entry.is_regular_file(fsError)) {
+							seedFileIfMissing(entry.path(),
+							                  docsDir / "fonts" / entry.path().filename());
+						}
 					}
 				}
+			}
+
+			if (usingBundleData) {
 
 				// One-time tidy-up: remove asset copies from Documents now that
 				// the bundle carries them. Guarded by a sentinel so it truly runs

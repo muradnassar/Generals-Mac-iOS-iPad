@@ -11,20 +11,31 @@
 #      provisioning profile from step 1, preserving entitlements.
 #   5. Optional: install to the first connected device via devicectl.
 #
-# Usage: ./scripts/build/ios/package-ios-zh.sh [--dev] [--install]
-#   --dev      skip bundling the 2.7 GB of game assets (code-only iteration)
-#   --install  install the packaged app to the first connected device
+# Usage: ./scripts/build/ios/package-ios-zh.sh [--dev] [--install] [--unsigned] [--ipa]
+#   --dev       skip bundling the 2.7 GB of game assets (code-only iteration; still bundles SupportData)
+#   --install   install the packaged app to the first connected device
+#   --unsigned  build without Apple Developer signing (for CI / Sideloadly / AltStore)
+#   --ipa       package the resulting .app into an .ipa archive
 set -euo pipefail
 
 DEV_MODE=0
 DO_INSTALL=0
+UNSIGNED=0
+MAKE_IPA=0
 for arg in "$@"; do
     case "$arg" in
-        --dev)     DEV_MODE=1 ;;
-        --install) DO_INSTALL=1 ;;
-        *) echo "ERROR: unknown argument '$arg' (usage: $0 [--dev] [--install])"; exit 1 ;;
+        --dev)      DEV_MODE=1 ;;
+        --install)  DO_INSTALL=1 ;;
+        --unsigned) UNSIGNED=1 ;;
+        --ipa)      MAKE_IPA=1 ;;
+        *) echo "ERROR: unknown argument '$arg' (usage: $0 [--dev] [--install] [--unsigned] [--ipa])"; exit 1 ;;
     esac
 done
+
+if [[ "${UNSIGNED}" == "1" && "${DO_INSTALL}" == "1" ]]; then
+    echo "ERROR: --unsigned cannot be combined with --install (devicectl requires a signed app)."
+    exit 1
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
@@ -52,13 +63,27 @@ echo "==> Generating Xcode project (xcodegen)"
 (cd "${IOS_DIR}" && xcodegen generate --quiet)
 
 echo "==> Building provisioning shell app"
-xcodebuild -project "${IOS_DIR}/${APP_NAME}.xcodeproj" \
-    -scheme "${APP_NAME}" -configuration Release \
-    -destination 'generic/platform=iOS' \
-    -derivedDataPath "${DERIVED}" \
-    DEVELOPMENT_TEAM="${TEAM_ID}" \
-    PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}" \
-    -allowProvisioningUpdates build | tail -3
+if [[ "${UNSIGNED}" == "1" ]]; then
+    xcodebuild -project "${IOS_DIR}/${APP_NAME}.xcodeproj" \
+        -scheme "${APP_NAME}" -configuration Release \
+        -destination 'generic/platform=iOS' \
+        -derivedDataPath "${DERIVED}" \
+        DEVELOPMENT_TEAM="" \
+        PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}" \
+        CODE_SIGN_STYLE=Manual \
+        CODE_SIGN_IDENTITY="" \
+        CODE_SIGNING_REQUIRED=NO \
+        CODE_SIGNING_ALLOWED=NO \
+        build | tail -3
+else
+    xcodebuild -project "${IOS_DIR}/${APP_NAME}.xcodeproj" \
+        -scheme "${APP_NAME}" -configuration Release \
+        -destination 'generic/platform=iOS' \
+        -derivedDataPath "${DERIVED}" \
+        DEVELOPMENT_TEAM="${TEAM_ID}" \
+        PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}" \
+        -allowProvisioningUpdates build | tail -3
+fi
 
 SHELL_APP="${DERIVED}/Build/Products/Release-iphoneos/${APP_NAME}.app"
 if [[ ! -d "${SHELL_APP}" ]]; then
@@ -155,6 +180,24 @@ if [[ "${DEV_MODE}" != "1" ]]; then
     cp "${CONFIG_SRC}/dxvk.conf" "${APP}/GameData/dxvk.conf"
     cp "${CONFIG_SRC}/Options.ini" "${APP}/GameData/DefaultOptions.ini"
     echo "    bundled $(du -sh "${APP}/GameData" | cut -f1) of game data"
+else
+    echo "==> Bundling SupportData (fonts + default config for Documents fallback)"
+    mkdir -p "${APP}/SupportData"
+    for cfg in dxvk.conf Options.ini; do
+        if [[ ! -f "${CONFIG_SRC}/${cfg}" ]]; then
+            echo "ERROR: ${CONFIG_SRC}/${cfg} missing (should ship with the repo in ios/config/)"
+            exit 1
+        fi
+    done
+    cp "${CONFIG_SRC}/dxvk.conf" "${APP}/SupportData/dxvk.conf"
+    cp "${CONFIG_SRC}/Options.ini" "${APP}/SupportData/DefaultOptions.ini"
+    if [[ -d "${FONTS_SRC}" ]]; then
+        mkdir -p "${APP}/SupportData/fonts"
+        cp "${FONTS_SRC}"/*.ttf "${APP}/SupportData/fonts/"
+        echo "    staged fonts + config into SupportData/"
+    else
+        echo "    WARNING: fonts not staged at ${FONTS_SRC} (run stage-fonts.sh so text renders on first run)"
+    fi
 fi
 
 # Loose icon PNGs alongside the compiled asset catalog: SpringBoard on some
@@ -171,22 +214,41 @@ fi
 # Point the executable's rpath at the embedded frameworks
 install_name_tool -add_rpath "@executable_path/Frameworks" "${APP}/${APP_NAME}" 2>/dev/null || true
 
-echo "==> Re-signing"
-ENTITLEMENTS="${OUT_DIR}/entitlements.plist"
-codesign -d --entitlements - --xml "${SHELL_APP}" > "${ENTITLEMENTS}" 2>/dev/null
+if [[ "${UNSIGNED}" == "1" ]]; then
+    echo "==> Skipping codesign (--unsigned mode)"
+else
+    echo "==> Re-signing"
+    ENTITLEMENTS="${OUT_DIR}/entitlements.plist"
+    codesign -d --entitlements - --xml "${SHELL_APP}" > "${ENTITLEMENTS}" 2>/dev/null
 
-for f in "${APP}/Frameworks/"*.dylib; do
-    [[ -f "$f" ]] && codesign --force --sign "${IDENTITY}" --timestamp=none "$f"
-done
-if [[ -d "${APP}/Frameworks/MoltenVK.framework" ]]; then
-    codesign --force --sign "${IDENTITY}" --timestamp=none "${APP}/Frameworks/MoltenVK.framework"
+    for f in "${APP}/Frameworks/"*.dylib; do
+        [[ -f "$f" ]] && codesign --force --sign "${IDENTITY}" --timestamp=none "$f"
+    done
+    if [[ -d "${APP}/Frameworks/MoltenVK.framework" ]]; then
+        codesign --force --sign "${IDENTITY}" --timestamp=none "${APP}/Frameworks/MoltenVK.framework"
+    fi
+    codesign --force --sign "${IDENTITY}" --timestamp=none \
+        --entitlements "${ENTITLEMENTS}" "${APP}"
+
+    codesign --verify --deep "${APP}" && echo "    signature OK"
 fi
-codesign --force --sign "${IDENTITY}" --timestamp=none \
-    --entitlements "${ENTITLEMENTS}" "${APP}"
-
-codesign --verify --deep "${APP}" && echo "    signature OK"
 
 echo "==> App ready: ${APP}"
+
+if [[ "${MAKE_IPA}" == "1" ]]; then
+    IPA_SUFFIX=""
+    if [[ "${UNSIGNED}" == "1" ]]; then
+        IPA_SUFFIX="-unsigned"
+    fi
+    IPA_PATH="${OUT_DIR}/${APP_NAME}${IPA_SUFFIX}.ipa"
+    PAYLOAD_DIR="${OUT_DIR}/Payload"
+    rm -rf "${PAYLOAD_DIR}" "${IPA_PATH}"
+    mkdir -p "${PAYLOAD_DIR}"
+    cp -R "${APP}" "${PAYLOAD_DIR}/"
+    (cd "${OUT_DIR}" && zip -qry "${IPA_PATH}" "Payload")
+    rm -rf "${PAYLOAD_DIR}"
+    echo "==> IPA ready: ${IPA_PATH} ($(du -sh "${IPA_PATH}" | cut -f1))"
+fi
 
 if [[ "${DO_INSTALL}" == "1" ]]; then
     echo "==> Installing to connected device"

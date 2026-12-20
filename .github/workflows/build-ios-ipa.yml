@@ -1,0 +1,151 @@
+name: Build iOS/iPadOS IPA (Unsigned)
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "Bundle identifier for the unsigned .ipa (overridden by Sideloadly/AltStore)"
+        required: false
+        default: "com.generalsx.generalszh"
+        type: string
+
+jobs:
+  build-ios-ipa:
+    name: GeneralsXZH@ios-vulkan (unsigned .ipa)
+    runs-on: macos-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Initialize iOS DXVK Submodule
+        run: |
+          git submodule update --init references/fbraz3-dxvk
+
+      - name: Cache Homebrew Packages
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-ios-${{ runner.os }}-${{ hashFiles('.github/workflows/build-ios-ipa.yml') }}
+          restore-keys: |
+            brew-ios-${{ runner.os }}-
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: 'ffc071e0c08432c60c9b64f00334c0227667931b'
+
+      - name: Install Build Dependencies
+        run: |
+          brew update
+          xcode-select -p || (echo "❌ Xcode command-line tools not installed"; exit 1)
+          brew install cmake ninja meson pkg-config xcodegen glslang \
+            autoconf autoconf-archive automake libtool
+
+          cmake --version | head -1
+          ninja --version | head -1
+          meson --version | head -1
+          xcodegen --version
+          xcodebuild -version
+
+      - name: Install Vulkan SDK (iOS MoltenVK Static XCFramework)
+        run: |
+          VULKAN_ZIP="/tmp/vulkansdk-macos-1.4.341.1.zip"
+          VULKAN_URL="https://sdk.lunarg.com/sdk/download/1.4.341.1/mac/vulkansdk-macos-1.4.341.1.zip"
+          EXPECTED_SHA256="632cbe96c8ed6ed00c6ce25e3a7738c466134f76586e1c51f1419410d7f9042e"
+
+          for attempt in 1 2 3; do
+            rm -f "$VULKAN_ZIP"
+            if curl -L --max-time 180 --retry 2 -o "$VULKAN_ZIP" "$VULKAN_URL"; then
+              ACTUAL_SHA256=$(shasum -a 256 "$VULKAN_ZIP" | awk '{print $1}')
+              if [ "$ACTUAL_SHA256" = "$EXPECTED_SHA256" ]; then
+                echo "✅ Valid Vulkan SDK SHA256: $ACTUAL_SHA256"
+                break
+              fi
+            fi
+            if [ $attempt -lt 3 ]; then sleep 15; fi
+          done
+
+          mkdir -p /tmp/vulkan-extract
+          unzip -oq "$VULKAN_ZIP" -d /tmp/vulkan-extract
+
+          VULKAN_APP=$(find /tmp/vulkan-extract -name "*.app" -type d | head -1)
+          if [ -n "$VULKAN_APP" ] && [ -f "$VULKAN_APP/Contents/MacOS/vulkansdk-macOS-1.4.341.1" ]; then
+            VULKAN_EXECUTABLE="$VULKAN_APP/Contents/MacOS/vulkansdk-macOS-1.4.341.1"
+          else
+            VULKAN_EXECUTABLE=$(find /tmp/vulkan-extract -name "vulkansdk-macOS-*" -type f | head -1)
+            chmod +x "$VULKAN_EXECUTABLE"
+          fi
+
+          INSTALL_TARGET="$HOME/VulkanSDK/1.4.341.1"
+          "$VULKAN_EXECUTABLE" \
+            --root "$INSTALL_TARGET" \
+            --accept-licenses \
+            --default-answer \
+            --confirm-command install
+
+          if [ -d "$INSTALL_TARGET/macOS" ]; then
+            VULKAN_SDK="$INSTALL_TARGET/macOS"
+          else
+            VULKAN_SDK="$INSTALL_TARGET"
+          fi
+
+          rm -rf /tmp/vulkan-extract "$VULKAN_ZIP"
+          echo "VULKAN_SDK=$VULKAN_SDK" >> "$GITHUB_ENV"
+
+          MVK_STATIC="$VULKAN_SDK/lib/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
+          if [ ! -f "$MVK_STATIC" ]; then
+            echo "❌ Static iOS MoltenVK not found at $MVK_STATIC"
+            exit 1
+          fi
+          echo "✅ Found static iOS MoltenVK: $MVK_STATIC"
+
+      - name: Stage Dynamic MoltenVK & Liberation Fonts
+        run: |
+          ./scripts/build/ios/fetch-moltenvk.sh
+          ./scripts/build/ios/stage-fonts.sh
+
+      - name: Configure CMake (ios-vulkan)
+        env:
+          VULKAN_SDK: ${{ env.VULKAN_SDK }}
+          VCPKG_ROOT: ${{ env.VCPKG_ROOT }}
+        run: |
+          mkdir -p logs
+          cmake --preset ios-vulkan 2>&1 | tee logs/configure_ios.log
+
+      - name: Build z_generals (iOS arm64)
+        env:
+          VULKAN_SDK: ${{ env.VULKAN_SDK }}
+          VCPKG_ROOT: ${{ env.VCPKG_ROOT }}
+        run: |
+          mkdir -p logs
+          NPROC=$(sysctl -n hw.ncpu)
+          cmake --build build/ios-vulkan --target z_generals -j "$NPROC" 2>&1 | tee logs/build_ios.log
+
+      - name: Package Unsigned .ipa
+        run: |
+          mkdir -p logs
+          GX_BUNDLE_ID="${{ inputs.bundle_id }}" \
+            ./scripts/build/ios/package-ios-zh.sh --dev --unsigned --ipa 2>&1 | tee logs/package_ios.log
+
+      - name: Upload Build Logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs-ios
+          path: logs/
+          retention-days: 7
+
+      - name: Upload Unsigned IPA
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: GeneralsXZH-iOS-iPadOS-unsigned-ipa
+          path: build/ios-package/GeneralsXZH-unsigned.ipa
+          retention-days: 14
