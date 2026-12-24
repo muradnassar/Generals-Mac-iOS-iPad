@@ -11,11 +11,20 @@ on:
         required: false
         default: "com.generalsx.generalszh"
         type: string
+      runner:
+        description: "macOS runner (macos-15-intel avoids arm64 capacity queues)"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-latest
 
 jobs:
   build-ios-ipa:
     name: GeneralsXZH@ios-vulkan (unsigned .ipa)
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 120
 
     steps:
