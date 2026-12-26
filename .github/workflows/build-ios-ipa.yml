@@ -54,12 +54,61 @@ jobs:
           echo "✅ vcpkg ready at $HOME/vcpkg"
 
       - name: Install Build Dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           set -euo pipefail
-          brew update
           xcode-select -p || (echo "❌ Xcode command-line tools not installed"; exit 1)
-          brew install cmake ninja meson pkg-config xcodegen glslang \
-            autoconf autoconf-archive automake libtool
+
+          MISSING=()
+          for pair in \
+            "cmake:cmake" \
+            "ninja:ninja" \
+            "pkg-config:pkg-config" \
+            "autoconf:autoconf" \
+            "automake:automake" \
+            "glibtool:libtool"; do
+            cmd="${pair%%:*}"
+            pkg="${pair##*:}"
+            if ! command -v "$cmd" >/dev/null 2>&1; then
+              MISSING+=("$pkg")
+            fi
+          done
+
+          if ! brew list autoconf-archive >/dev/null 2>&1; then
+            MISSING+=("autoconf-archive")
+          fi
+
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "Installing missing Homebrew packages: ${MISSING[*]}"
+            brew install "${MISSING[@]}"
+          else
+            echo "✅ All required Homebrew CLI tools are already installed"
+          fi
+
+          if ! command -v meson >/dev/null 2>&1; then
+            echo "Installing meson via pip3..."
+            python3 -m pip install --user --break-system-packages meson || python3 -m pip install --user meson
+            PYTHON_USER_BIN="$(python3 -m site --user-base)/bin"
+            echo "$PYTHON_USER_BIN" >> "$GITHUB_PATH"
+            export PATH="$PYTHON_USER_BIN:$PATH"
+          fi
+
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            echo "Installing prebuilt xcodegen release binary..."
+            curl -fL -o /tmp/xcodegen.zip \
+              "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip"
+            unzip -oq /tmp/xcodegen.zip -d /tmp/xcodegen-extract
+            rm -rf "$HOME/.local/xcodegen"
+            mkdir -p "$HOME/.local/bin"
+            cp -R /tmp/xcodegen-extract/xcodegen "$HOME/.local/xcodegen"
+            chmod +x "$HOME/.local/xcodegen/bin/xcodegen"
+            ln -sf "$HOME/.local/xcodegen/bin/xcodegen" "$HOME/.local/bin/xcodegen"
+            rm -rf /tmp/xcodegen.zip /tmp/xcodegen-extract
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
 
           cmake --version | head -1
           ninja --version | head -1
@@ -112,6 +161,7 @@ jobs:
 
           rm -rf /tmp/vulkan-extract "$VULKAN_ZIP"
           echo "VULKAN_SDK=$VULKAN_SDK" >> "$GITHUB_ENV"
+          echo "$VULKAN_SDK/bin" >> "$GITHUB_PATH"
 
           MVK_STATIC="$VULKAN_SDK/lib/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
           if [ ! -f "$MVK_STATIC" ]; then
