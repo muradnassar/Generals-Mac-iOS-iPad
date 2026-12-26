@@ -102,13 +102,12 @@ jobs:
               "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip"
             unzip -oq /tmp/xcodegen.zip -d /tmp/xcodegen-extract
             rm -rf "$HOME/.local/xcodegen"
-            mkdir -p "$HOME/.local/bin"
+            mkdir -p "$HOME/.local"
             cp -R /tmp/xcodegen-extract/xcodegen "$HOME/.local/xcodegen"
             chmod +x "$HOME/.local/xcodegen/bin/xcodegen"
-            ln -sf "$HOME/.local/xcodegen/bin/xcodegen" "$HOME/.local/bin/xcodegen"
             rm -rf /tmp/xcodegen.zip /tmp/xcodegen-extract
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-            export PATH="$HOME/.local/bin:$PATH"
+            echo "$HOME/.local/xcodegen/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.local/xcodegen/bin:$PATH"
           fi
 
           cmake --version | head -1
