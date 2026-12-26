@@ -35,7 +35,8 @@ jobs:
 
       - name: Initialize iOS DXVK Submodule
         run: |
-          git submodule update --init references/fbraz3-dxvk
+          git submodule update --init --recursive references/fbraz3-dxvk
+          ls -la references/fbraz3-dxvk/include/native/directx || true
 
       - name: Cache Homebrew Packages
         uses: actions/cache@v5
